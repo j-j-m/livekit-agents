@@ -19,6 +19,7 @@ import base64
 import dataclasses
 import json
 import os
+import time
 import weakref
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -92,6 +93,7 @@ DEFAULT_VOICE_ID = "l7kNoIfnJKPg7779LI2t"
 API_BASE_URL_V1 = "https://api.elevenlabs.io/v1"
 AUTHORIZATION_HEADER = "xi-api-key"
 WS_INACTIVITY_TIMEOUT = 180
+NON_WEBSOCKET_MODELS = {"eleven_v3"}
 
 
 class TTS(tts.TTS):
@@ -198,7 +200,7 @@ class TTS(tts.TTS):
             pronunciation_dictionary_locators=pronunciation_dictionary_locators,
         )
         self._session = http_session
-        self._streams = weakref.WeakSet[SynthesizeStream]()
+        self._streams: weakref.WeakSet[SynthesizeStream | HTTPSynthesizeStream] = weakref.WeakSet()
 
         self._current_connection: _Connection | None = None
         self._connection_lock = asyncio.Lock()
@@ -293,8 +295,12 @@ class TTS(tts.TTS):
 
     def stream(
         self, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
-    ) -> SynthesizeStream:
-        stream = SynthesizeStream(tts=self, conn_options=conn_options)
+    ) -> SynthesizeStream | HTTPSynthesizeStream:
+        stream: SynthesizeStream | HTTPSynthesizeStream
+        if self._opts.model in NON_WEBSOCKET_MODELS:
+            stream = HTTPSynthesizeStream(tts=self, conn_options=conn_options)
+        else:
+            stream = SynthesizeStream(tts=self, conn_options=conn_options)
         self._streams.add(stream)
         return stream
 
@@ -477,6 +483,225 @@ class SynthesizeStream(tts.SynthesizeStream):
         finally:
             output_emitter.end_segment()
             await utils.aio.gracefully_cancel(input_t, stream_t)
+
+
+class HTTPSynthesizeStream(tts.SynthesizeStream):
+    """HTTP-based streaming for models that don't support WebSocket (e.g., eleven_v3).
+
+    Uses the POST /v1/text-to-speech/{voice_id}/stream endpoint with chunked
+    transfer encoding. Unlike WebSocket streaming, this buffers all input text
+    before making a single HTTP request, as the endpoint doesn't support
+    incremental text input.
+    """
+
+    def __init__(self, *, tts: TTS, conn_options: APIConnectOptions):
+        super().__init__(tts=tts, conn_options=conn_options)
+        self._tts: TTS = tts
+        self._opts = replace(tts._opts)
+        self._context_id = utils.shortuuid()
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        output_emitter.initialize(
+            request_id=self._context_id,
+            sample_rate=self._opts.sample_rate,
+            num_channels=1,
+            stream=True,
+            mime_type=_encoding_to_mimetype(self._opts.encoding),
+        )
+        output_emitter.start_segment(segment_id=self._context_id)
+
+        voice_settings = (
+            _strip_nones(dataclasses.asdict(self._opts.voice_settings))
+            if is_given(self._opts.voice_settings)
+            else None
+        )
+
+        text_buffer: list[str] = []
+        tokenizer_stream = self._opts.word_tokenizer.stream()
+
+        async def _input_task() -> None:
+            async for data in self._input_ch:
+                if isinstance(data, self._FlushSentinel):
+                    tokenizer_stream.flush()
+                    continue
+                tokenizer_stream.push_text(data)
+            tokenizer_stream.end_input()
+
+        async def _tokenizer_task() -> None:
+            async for data in tokenizer_stream:
+                text_buffer.append(data.token)
+
+        input_t = asyncio.create_task(_input_task())
+        tokenizer_t = asyncio.create_task(_tokenizer_task())
+
+        try:
+            await asyncio.gather(input_t, tokenizer_t)
+
+            if not text_buffer:
+                return
+
+            full_text = " ".join(text_buffer)
+            self._mark_started()
+
+            request_body: dict[str, Any] = {
+                "text": full_text,
+                "model_id": self._opts.model,
+            }
+
+            if voice_settings:
+                request_body["voice_settings"] = voice_settings
+
+            if is_given(self._opts.language):
+                request_body["language_code"] = str(self._opts.language)
+
+            logger.info(
+                "HTTPSynthesizeStream sending request, "
+                "text_length=%d chars, model=%s",
+                len(full_text),
+                self._opts.model,
+            )
+
+            request_start = time.time()
+
+            use_timestamps = self._opts.sync_alignment
+            url = _synthesize_url(self._opts, with_timestamps=use_timestamps)
+
+            async with self._tts._ensure_session().post(
+                url,
+                headers={AUTHORIZATION_HEADER: self._opts.api_key},
+                json=request_body,
+                timeout=aiohttp.ClientTimeout(
+                    total=None,
+                    sock_connect=self._conn_options.timeout,
+                ),
+            ) as resp:
+                resp.raise_for_status()
+
+                if use_timestamps:
+                    await self._handle_timestamps_response(
+                        resp, output_emitter, request_start
+                    )
+                elif resp.content_type.startswith("audio/"):
+                    await self._handle_audio_response(
+                        resp, output_emitter, request_start
+                    )
+                else:
+                    content = await resp.text()
+                    raise APIError(
+                        message="11labs returned unexpected content type", body=content
+                    )
+
+                output_emitter.flush()
+
+        except asyncio.TimeoutError as e:
+            raise APITimeoutError() from e
+        except APIError:
+            raise
+        except aiohttp.ClientResponseError as e:
+            raise APIStatusError(
+                message=e.message,
+                status_code=e.status,
+                request_id=None,
+                body=None,
+            ) from e
+        except Exception as e:
+            raise APIConnectionError() from e
+        finally:
+            output_emitter.end_segment()
+            await utils.aio.gracefully_cancel(input_t, tokenizer_t)
+            await tokenizer_stream.aclose()
+
+    async def _handle_audio_response(
+        self,
+        resp: aiohttp.ClientResponse,
+        output_emitter: tts.AudioEmitter,
+        request_start: float,
+    ) -> None:
+        """Handle raw audio streaming response (no timestamps)."""
+        first_chunk_time = None
+
+        async for data, _ in resp.content.iter_chunks():
+            if data:
+                if first_chunk_time is None:
+                    first_chunk_time = time.time()
+                    ttfb_ms = (first_chunk_time - request_start) * 1000
+                    logger.info(
+                        "HTTPSynthesizeStream first audio chunk, ttfb=%.0fms",
+                        ttfb_ms,
+                    )
+
+                output_emitter.push(data)
+
+    async def _handle_timestamps_response(
+        self,
+        resp: aiohttp.ClientResponse,
+        output_emitter: tts.AudioEmitter,
+        request_start: float,
+    ) -> None:
+        """Handle NDJSON response from /stream/with-timestamps endpoint."""
+        text_buf = ""
+        start_times_ms: list[int] = []
+        durations_ms: list[int] = []
+        first_chunk_time = None
+
+        async for line_bytes in resp.content:
+            line = line_bytes.decode("utf-8").strip()
+            if not line:
+                continue
+
+            try:
+                data = json.loads(line)
+
+                if audio_b64 := data.get("audio_base64"):
+                    audio_bytes = base64.b64decode(audio_b64)
+                    output_emitter.push(audio_bytes)
+
+                    if first_chunk_time is None:
+                        first_chunk_time = time.time()
+                        ttfb_ms = (first_chunk_time - request_start) * 1000
+                        logger.info(
+                            "HTTPSynthesizeStream first chunk, ttfb=%.0fms",
+                            ttfb_ms,
+                        )
+
+                alignment = data.get("alignment")
+                if alignment:
+                    chars = alignment.get("chars", [])
+                    starts_ms = alignment.get("charStartTimesMs", [])
+                    durs_ms = alignment.get("charDurationsMs", [])
+
+                    if chars and starts_ms and durs_ms:
+                        text_buf += "".join(chars)
+                        start_times_ms += starts_ms
+                        durations_ms += durs_ms
+
+                        timed_words, text_buf = _to_timed_words(
+                            text_buf, start_times_ms, durations_ms
+                        )
+                        if timed_words:
+                            output_emitter.push_timed_transcript(timed_words)
+
+                        remaining = len(text_buf)
+                        start_times_ms = (
+                            start_times_ms[-remaining:] if remaining else []
+                        )
+                        durations_ms = (
+                            durations_ms[-remaining:] if remaining else []
+                        )
+
+            except (json.JSONDecodeError, KeyError) as e:
+                logger.warning(
+                    "HTTPSynthesizeStream failed to parse response line: %s", e
+                )
+                continue
+
+        # Flush any remaining text
+        if text_buf:
+            timed_words, _ = _to_timed_words(
+                text_buf, start_times_ms, durations_ms, flush=True
+            )
+            if timed_words:
+                output_emitter.push_timed_transcript(timed_words)
 
 
 @dataclass
@@ -832,13 +1057,14 @@ def _strip_nones(data: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in data.items() if is_given(v) and v is not None}
 
 
-def _synthesize_url(opts: _TTSOptions) -> str:
+def _synthesize_url(opts: _TTSOptions, with_timestamps: bool = False) -> str:
     base_url = opts.base_url
     voice_id = opts.voice_id
     model_id = opts.model
     output_format = opts.encoding
+    endpoint = "stream/with-timestamps" if with_timestamps else "stream"
     url = (
-        f"{base_url}/text-to-speech/{voice_id}/stream?"
+        f"{base_url}/text-to-speech/{voice_id}/{endpoint}?"
         f"model_id={model_id}&output_format={output_format}"
     )
     if is_given(opts.streaming_latency):
